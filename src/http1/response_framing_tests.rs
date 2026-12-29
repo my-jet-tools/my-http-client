@@ -78,7 +78,9 @@ async fn head_with_content_length_returns_empty_without_hang() {
         .unwrap();
 
     let (builder, body_size) = match response_head {
-        ResponseHead::LengthBased { builder, body_size } => (builder, body_size),
+        ResponseHead::LengthBased {
+            builder, body_size, ..
+        } => (builder, body_size),
         other => panic!("Expected LengthBased, got {:?}", other),
     };
     assert_eq!(body_size, 0);
@@ -232,7 +234,9 @@ async fn no_content_204_with_content_length_returns_empty() {
         .unwrap();
 
     let (builder, body_size) = match response_head {
-        ResponseHead::LengthBased { builder, body_size } => (builder, body_size),
+        ResponseHead::LengthBased {
+            builder, body_size, ..
+        } => (builder, body_size),
         other => panic!("Expected LengthBased, got {:?}", other),
     };
     assert_eq!(body_size, 0);
@@ -257,7 +261,9 @@ async fn not_modified_304_with_content_length_returns_empty() {
         .unwrap();
 
     let (builder, body_size) = match response_head {
-        ResponseHead::LengthBased { builder, body_size } => (builder, body_size),
+        ResponseHead::LengthBased {
+            builder, body_size, ..
+        } => (builder, body_size),
         other => panic!("Expected LengthBased, got {:?}", other),
     };
     assert_eq!(body_size, 0);
@@ -300,7 +306,9 @@ async fn length_based_body_still_works() {
         .unwrap();
 
     let (builder, body_size) = match response_head {
-        ResponseHead::LengthBased { builder, body_size } => (builder, body_size),
+        ResponseHead::LengthBased {
+            builder, body_size, ..
+        } => (builder, body_size),
         other => panic!("Expected LengthBased, got {:?}", other),
     };
     assert_eq!(body_size, 5);
@@ -324,7 +332,7 @@ async fn chunked_body_still_works() {
         .unwrap();
 
     let builder = match response_head {
-        ResponseHead::Chunked { builder } => builder,
+        ResponseHead::Chunked { builder, .. } => builder,
         other => panic!("Expected Chunked, got {:?}", other),
     };
 
@@ -397,7 +405,9 @@ async fn interim_100_continue_is_skipped_then_final_response_read() {
         .await
         .unwrap();
     let (builder, body_size) = match second {
-        ResponseHead::LengthBased { builder, body_size } => (builder, body_size),
+        ResponseHead::LengthBased {
+            builder, body_size, ..
+        } => (builder, body_size),
         other => panic!("Expected LengthBased, got {:?}", other),
     };
     assert_eq!(body_size, 2);
@@ -446,6 +456,51 @@ async fn websocket_upgrade_still_detected() {
     assert!(
         matches!(response_head, ResponseHead::WebSocketUpgrade(_)),
         "Expected WebSocketUpgrade, got {:?}",
+        response_head
+    );
+}
+
+/// An upgrade which is refused is an ordinary response: a 426 names the protocol it
+/// wants in the very same `Upgrade` header. Its body is framed the way any other is,
+/// whichever order its headers come in, and the connection goes on with HTTP.
+#[tokio::test]
+async fn a_refused_websocket_upgrade_is_an_ordinary_response() {
+    for head in [
+        &b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nContent-Length: 7\r\n\r\n"[..],
+        b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 7\r\nUpgrade: websocket\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nUpgrade: websocket\r\n\r\n",
+    ] {
+        let (mut read_half, _held, mut buf) = setup(head, false).await;
+
+        let response_head =
+            read_headers(&mut read_half, &mut buf, TIMEOUT, false, Some(Method::GET))
+                .await
+                .unwrap();
+
+        assert!(
+            matches!(
+                response_head,
+                ResponseHead::LengthBased { body_size: 7, .. }
+            ),
+            "{}: got {:?}",
+            String::from_utf8_lossy(head),
+            response_head
+        );
+    }
+
+    let (mut read_half, _held, mut buf) = setup(
+        b"HTTP/1.1 426 Upgrade Required\r\nTransfer-Encoding: chunked\r\nUpgrade: websocket\r\n\r\n",
+        false,
+    )
+    .await;
+
+    let response_head = read_headers(&mut read_half, &mut buf, TIMEOUT, false, Some(Method::GET))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(response_head, ResponseHead::Chunked { .. }),
+        "got {:?}",
         response_head
     );
 }
@@ -689,7 +744,7 @@ async fn read_loop_over(chunks: Vec<Vec<u8>>) -> super::HttpTask<ScriptedReads> 
     let (read_half, write_half) = tokio::io::split(stream);
 
     let inner = std::sync::Arc::new(super::MyHttpClientInner::new("test".to_string(), None));
-    inner
+    let progress = inner
         .new_connection(CONNECTION_ID, write_half, TIMEOUT)
         .await
         .unwrap();
@@ -698,7 +753,7 @@ async fn read_loop_over(chunks: Vec<Vec<u8>>) -> super::HttpTask<ScriptedReads> 
     let awaiter = task.get_awaiter();
     inner.queue_of_requests.push(Method::GET, task);
 
-    super::read_loop::read_loop(read_half, CONNECTION_ID, inner, TIMEOUT)
+    super::read_loop::read_loop(read_half, CONNECTION_ID, inner, progress, TIMEOUT)
         .await
         .unwrap();
 

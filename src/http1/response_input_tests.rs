@@ -168,6 +168,69 @@ async fn a_content_length_cut_in_the_middle_of_a_char_fails_the_request_with_the
     );
 }
 
+/// The head tells two ends of the body, or one this client can not find. With the wrong one of
+/// them the next response on the connection starts in the middle of this one
+#[tokio::test]
+async fn a_body_which_does_not_have_one_end_fails_the_request() {
+    let responses: [&'static [u8]; 8] = [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nok",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nok",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nContent-Length: 2\r\n\r\nok",
+    ];
+
+    for response in responses {
+        assert_eq!(
+            outcome_of(response, Then::KeepOpen).await,
+            "CanNotExecuteRequest(\"Content-Length and Transfer-Encoding do not tell where the body of the response ends\")",
+            "{}",
+            String::from_utf8_lossy(response)
+        );
+    }
+}
+
+/// The same length told twice is one length. And where there is no body to look for the end of,
+/// whatever is told about it is of no matter
+#[tokio::test]
+async fn a_body_which_has_one_end_is_read_to_it() {
+    let responses: [(&'static [u8], &str); 3] = [
+        (
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
+            "Ok(200)",
+        ),
+        (
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "Ok(304)",
+        ),
+        (
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
+            "Ok(204)",
+        ),
+    ];
+
+    for (response, expected) in responses {
+        assert_eq!(outcome_of(response, Then::KeepOpen).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_content_length_which_is_not_digits_fails_the_request_with_the_reason() {
+    for length in ["+2", "-2", "0x2", "2, 2", "2\u{b}", "2\r", ""] {
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\nok");
+        let response: &'static [u8] = response.into_bytes().leak();
+
+        let outcome = outcome_of(response, Then::KeepOpen).await;
+        assert!(
+            outcome.contains("Invalid Content-Length value"),
+            "{length:?}: {outcome}"
+        );
+    }
+}
+
 /// The data of the body which came before it has ended, and the error it has ended
 /// with. `None` is a body which is complete
 async fn body_of(response: MyHttpResponse<TcpStream>) -> (Vec<u8>, Option<String>) {
@@ -230,19 +293,37 @@ async fn a_chunk_size_which_is_not_utf8_ends_the_body_with_an_error() {
     );
 }
 
+/// `0x5` is not a chunk of no bytes, the one which ends the body: the rest of it would be read as
+/// the next response
 #[tokio::test]
 async fn a_chunk_size_which_is_not_a_number_ends_the_body_with_an_error() {
-    let (data, error) = chunked_body_of(
-        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\nxyz\r\n",
+    for size in ["xyz", "0x5", "5 5", "5,", "-5", "+5", ""] {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHello\r\n{size}\r\nWorld\r\n0\r\n\r\n"
+        );
+        let (data, error) = chunked_body_of(response.into_bytes().leak(), Then::KeepOpen).await;
+
+        assert_eq!(data, b"Hello".to_vec(), "{size:?}");
+        assert_eq!(
+            error,
+            Some(format!(
+                "The response body is not complete: Invalid chunk size: {size:?}"
+            ))
+        );
+    }
+}
+
+/// An extension of a chunk says nothing about its size, and so do the spaces some servers write
+/// behind it
+#[tokio::test]
+async fn what_may_be_behind_a_chunk_size_is_read_past() {
+    let body = chunked_body_of(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;name=value\r\nHello\r\n1  \r\n \r\n5 ;a\r\nWorld\r\n0;last\r\n\r\n",
         Then::KeepOpen,
     )
     .await;
 
-    assert_eq!(data, b"Hello".to_vec());
-    assert_eq!(
-        error.as_deref(),
-        Some("The response body is not complete: Invalid chunk size: \"xyz\"")
-    );
+    assert_eq!(body, (b"Hello World".to_vec(), None));
 }
 
 /// The upstream is gone in the middle of the body: what has been read is not the

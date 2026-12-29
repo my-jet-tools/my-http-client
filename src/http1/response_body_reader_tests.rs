@@ -1395,7 +1395,7 @@ where
 
     let inner = Arc::new(super::MyHttpClientInner::new("test".to_string(), None));
 
-    inner
+    let progress = inner
         .new_connection(CONNECTION_ID, write_half, REQUEST_TIMEOUT)
         .await
         .unwrap();
@@ -1413,6 +1413,7 @@ where
         read_half,
         CONNECTION_ID,
         inner,
+        progress,
         REQUEST_TIMEOUT,
     ));
 

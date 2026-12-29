@@ -7,7 +7,12 @@ use crate::{MyHttpClientConnector, MyHttpClientError};
 
 use super::{HttpAwaiterTask, HttpTask, MyHttpClientDisconnection, MyHttpRequest, MyHttpResponse};
 
+use super::shared_dial::SharedDial;
 use super::MyHttpClientInner;
+
+/// How many times a request which has not been sent yet may find its connection gone. A server
+/// which hangs up on every connection must not keep the client dialing for ever
+pub const MAX_RECONNECTS: usize = 4;
 
 lazy_static::lazy_static! {
     pub static ref CONNECTION_ID: Arc<AtomicU64> = {
@@ -20,13 +25,15 @@ pub struct MyHttpClient<
     TConnector: MyHttpClientConnector<TStream> + Send + Sync + 'static,
 > {
     inner: Arc<MyHttpClientInner<TStream>>,
-    connector: TConnector,
+    // Behind an Arc for the shared dial: it borrows nothing from the client
+    connector: Arc<TConnector>,
     send_to_socket_timeout: std::time::Duration,
     connect_timeout: std::time::Duration,
     read_from_stream_timeout: std::time::Duration,
     // tokio::sync::Mutex by design: held for the whole streamed request, which is an
     // await point per chunk, so parking_lot does not fit
     streaming_lock: tokio::sync::Mutex<()>,
+    shared_dial: SharedDial,
 }
 
 impl<
@@ -42,11 +49,12 @@ impl<
 
         Self {
             inner,
-            connector,
+            connector: Arc::new(connector),
             send_to_socket_timeout: std::time::Duration::from_secs(30),
             connect_timeout: std::time::Duration::from_secs(5),
             read_from_stream_timeout: std::time::Duration::from_secs(120),
             streaming_lock: tokio::sync::Mutex::new(()),
+            shared_dial: SharedDial::default(),
         }
     }
 
@@ -61,11 +69,12 @@ impl<
 
         Self {
             inner,
-            connector,
+            connector: Arc::new(connector),
             send_to_socket_timeout: std::time::Duration::from_secs(30),
             connect_timeout: std::time::Duration::from_secs(5),
             read_from_stream_timeout: std::time::Duration::from_secs(120),
             streaming_lock: tokio::sync::Mutex::new(()),
+            shared_dial: SharedDial::default(),
         }
     }
 
@@ -81,22 +90,43 @@ impl<
     }
 
     pub async fn connect(&self) -> Result<(), MyHttpClientError> {
-        let connect_feature = self.connector.connect();
+        self.start_dial().await
+    }
 
-        let Ok(connect_result) = tokio::time::timeout(self.connect_timeout, connect_feature).await
+    /// A dial which borrows nothing from the client, so that it can be shared - see
+    /// [`SharedDial`]
+    fn start_dial(
+        &self,
+    ) -> impl std::future::Future<Output = Result<(), MyHttpClientError>> + Send + 'static {
+        Self::dial(
+            self.inner.clone(),
+            self.connector.clone(),
+            self.connect_timeout,
+            self.send_to_socket_timeout,
+            self.read_from_stream_timeout,
+        )
+    }
+
+    async fn dial(
+        inner: Arc<MyHttpClientInner<TStream>>,
+        connector: Arc<TConnector>,
+        connect_timeout: std::time::Duration,
+        send_to_socket_timeout: std::time::Duration,
+        read_from_stream_timeout: std::time::Duration,
+    ) -> Result<(), MyHttpClientError> {
+        let connect_feature = connector.connect();
+
+        let Ok(connect_result) = tokio::time::timeout(connect_timeout, connect_feature).await
         else {
             return Err(MyHttpClientError::CanNotConnectToRemoteHost(format!(
                 "Can not connect to remote endpoint: '{}' Timeout: {:?}",
-                self.connector
-                    .get_remote_endpoint()
-                    .get_host_port()
-                    .as_str(),
-                self.connect_timeout
+                connector.get_remote_endpoint().get_host_port().as_str(),
+                connect_timeout
             )));
         };
 
         let receiver = {
-            let mut state = self.inner.state.lock().await;
+            let mut state = inner.state.lock().await;
             if state.1.is_none() {
                 let (sender, receiver) = tokio::sync::mpsc::channel(1024);
                 state.1 = Some(sender);
@@ -107,7 +137,7 @@ impl<
         };
 
         if let Some(receiver) = receiver {
-            let inner_cloned = self.inner.clone();
+            let inner_cloned = inner.clone();
             tokio::spawn(async move {
                 if let Some(metrics) = &inner_cloned.metrics {
                     metrics.write_thread_start(&inner_cloned.name);
@@ -130,17 +160,14 @@ impl<
 
         let (reader, writer) = tokio::io::split(stream);
 
-        self.inner
-            .new_connection(current_connection_id, writer, self.send_to_socket_timeout)
+        let progress = inner
+            .new_connection(current_connection_id, writer, send_to_socket_timeout)
             .await?;
 
-        let debug = self.connector.is_debug();
+        let debug = connector.is_debug();
 
-        let read_from_stream_timeout = self.read_from_stream_timeout;
-
-        let inner_cloned = self.inner.clone();
         tokio::spawn(async move {
-            let inner = inner_cloned.clone();
+            let inner_cloned = inner.clone();
 
             if let Some(metrics) = &inner_cloned.metrics {
                 metrics.read_thread_start(&inner.name);
@@ -150,6 +177,7 @@ impl<
                     reader,
                     current_connection_id,
                     inner_cloned.clone(),
+                    progress,
                     read_from_stream_timeout,
                 )
                 .await;
@@ -213,38 +241,92 @@ impl<
         Ok(())
     }
 
+    /// Dials a connection in place of the one which is gone. All the requests of that connection
+    /// come here at the same time, and they share the dial with its result - see [`SharedDial`]
+    async fn reconnect(&self) -> Result<(), MyHttpClientError> {
+        self.shared_dial
+            .wait(|| {
+                let inner = self.inner.clone();
+                let dial = self.start_dial();
+
+                async move {
+                    // The dial which was over right before this one may have got a connection
+                    if inner.is_connected().await {
+                        return Ok(());
+                    }
+
+                    dial.await
+                }
+            })
+            .await
+    }
+
+    /// Sends the request through the connection there is, or through a new one.
+    ///
+    /// A connection which is gone is found out in two ways. The request has not been written to
+    /// it - then it goes through a new one, whatever it is. Or the request is written and no
+    /// response comes - then nobody knows what the server has done of it, and it is sent once
+    /// more only if both hold:
+    ///
+    /// * its method is idempotent: a `POST` is an error for its caller, not a second order;
+    /// * the connection has brought a response before: the server closes an idle connection when
+    ///   it wants to, right when a request is on its way as well. A server which hangs up on a
+    ///   connection of its first request does it because of the request, and would do it again
     async fn send_payload(
         &self,
         request: &MyHttpRequest,
         request_timeout: std::time::Duration,
     ) -> Result<(HttpTask<TStream>, u64, Option<Instant>), MyHttpClientError> {
+        // Starts when the request is given to a connection first. The second attempt, the dial
+        // before it and the body of the response are all within the same time
+        let mut started = None;
+        let mut reconnects = 0;
+        let mut is_repeated = false;
+
         loop {
-            // Every attempt has the whole timeout, and so has the body of its response
-            let deadline = Instant::now().checked_add(request_timeout);
+            match self.inner.send(request).await {
+                Ok(sent) => {
+                    let deadline =
+                        *started.get_or_insert_with(|| Instant::now().checked_add(request_timeout));
 
-            let err = match self.inner.send(request).await {
-                Ok((awaiter, connection_id)) => {
-                    let await_feature = awaiter.get_result();
-
-                    let Ok(result) = tokio::time::timeout(request_timeout, await_feature).await
-                    else {
+                    let Some(result) = until(deadline, sent.awaiter.get_result()).await else {
                         return Err(MyHttpClientError::RequestTimeout(request_timeout));
                     };
 
                     match result {
-                        Ok(response) => return Ok((response, connection_id, deadline)),
-                        Err(err) => err,
+                        Ok(response) => return Ok((response, sent.connection_id, deadline)),
+                        Err(err) if !err.is_retryable() => return Err(err),
+                        Err(_) => {
+                            if sent.progress.is_written(sent.request_no) {
+                                if is_repeated
+                                    || !request.get_method().is_idempotent()
+                                    || !sent.progress.has_answered()
+                                {
+                                    return Err(MyHttpClientError::CanNotExecuteRequest(
+                                        "The connection is closed before the response has come"
+                                            .to_string(),
+                                    ));
+                                }
+
+                                is_repeated = true;
+                            }
+                        }
                     }
                 }
-                Err(err) => err,
-            };
-
-            if err.is_retryable() {
-                self.connect().await?;
-                continue;
+                Err(err) if !err.is_retryable() => return Err(err),
+                Err(_) => {}
             }
 
-            return Err(err);
+            if reconnects >= MAX_RECONNECTS {
+                return Err(MyHttpClientError::Disconnected);
+            }
+
+            reconnects += 1;
+
+            match until(started.flatten(), self.reconnect()).await {
+                Some(result) => result?,
+                None => return Err(MyHttpClientError::RequestTimeout(request_timeout)),
+            }
         }
     }
 
@@ -272,6 +354,9 @@ impl<
     /// while it is being sent and there is nothing left to replay, so the request is
     /// never retried once its head has reached the wire. `request_timeout` covers the
     /// whole call - the upload included.
+    ///
+    /// The server may answer before the end of the payload and close the connection. The
+    /// answer is the result then, and the rest of the payload is not sent.
     pub async fn do_streamed_request<TBody>(
         &self,
         req: &MyHttpRequest,
@@ -302,17 +387,17 @@ impl<
         // Nothing is consumed until the head reaches the wire - neither the head, which
         // is borrowed, nor the body, which is not polled yet - so reconnecting and
         // starting over is safe here and only here
-        let mut attempt_no = 0;
+        let mut reconnects = 0;
         let (awaiter, connection_id) = loop {
             match self.inner.start_streamed_request(req, content_size).await {
                 Ok(result) => break result,
                 Err(err) => {
-                    if !err.is_retryable() || attempt_no > 3 {
+                    if !err.is_retryable() || reconnects >= MAX_RECONNECTS {
                         return Err(err);
                     }
 
-                    attempt_no += 1;
-                    self.connect().await?;
+                    reconnects += 1;
+                    self.reconnect().await?;
                 }
             }
         };
@@ -386,9 +471,13 @@ impl<
                 }
             }
 
-            self.inner
+            if let Err(err) = self
+                .inner
                 .publish_chunk(connection_id, &chunk, content_size)
-                .await?;
+                .await
+            {
+                return early_response_or(awaiter, err).await;
+            }
 
             published += chunk.len();
         }
@@ -404,9 +493,13 @@ impl<
             }
         }
 
-        self.inner
+        if let Err(err) = self
+            .inner
             .finish_streamed_request(connection_id, content_size)
-            .await?;
+            .await
+        {
+            return early_response_or(awaiter, err).await;
+        }
 
         awaiter.get_result().await
     }
@@ -450,6 +543,11 @@ impl<
         }
     }
 
+    /// Sends a request and gives its response. What happens when the connection is lost on the
+    /// way is the same for every caller: a request nobody has seen yet goes through a new
+    /// connection, and one which was written and got no response is sent once more only when it
+    /// is safe - an idempotent method, on a connection which has brought a response before.
+    /// Otherwise it is `CanNotExecuteRequest`, and the caller decides
     pub async fn do_request(
         &self,
         req: &MyHttpRequest,
@@ -466,6 +564,36 @@ impl<
 
         self.get_response(task, connection_id, deadline, request_timeout)
             .await
+    }
+}
+
+/// What a streamed request ends with when its body can not be written any more: `err` is why.
+///
+/// The server may have answered without waiting for the whole of the body - it is too big, say -
+/// and closed the connection. The caller needs that answer then, and not the news that the
+/// connection is gone
+async fn early_response_or<TStream: tokio::io::AsyncRead + Send + Sync + 'static>(
+    awaiter: HttpAwaiterTask<TStream>,
+    err: MyHttpClientError,
+) -> Result<HttpTask<TStream>, MyHttpClientError> {
+    // The connection serves somebody else's web socket, and nobody is going to answer
+    if err.is_web_socket_upgraded() {
+        return Err(err);
+    }
+
+    // The connection is gone, so there is a result by now: a response, or the loss of it
+    awaiter.get_result().await.map_err(|_| err)
+}
+
+/// The result of the future, or `None` when the deadline comes first. No deadline is one which is
+/// too far for the clock
+async fn until<TResult>(
+    deadline: Option<Instant>,
+    future: impl std::future::Future<Output = TResult>,
+) -> Option<TResult> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
+        None => Some(future.await),
     }
 }
 

@@ -26,6 +26,25 @@ impl MyHttpClientError {
     pub fn is_retryable(&self) -> bool {
         matches!(self, MyHttpClientError::Disconnected)
     }
+
+    /// The same error for one more request, when several of them have waited for one thing
+    pub(crate) fn duplicate(&self) -> Self {
+        match self {
+            Self::CanNotConnectToRemoteHost(reason) => {
+                Self::CanNotConnectToRemoteHost(reason.clone())
+            }
+            Self::UpgradedToWebSocket => Self::UpgradedToWebSocket,
+            Self::Disconnected => Self::Disconnected,
+            Self::Disposed => Self::Disposed,
+            Self::RequestTimeout(timeout) => Self::RequestTimeout(*timeout),
+            Self::ResponseBodyTooLarge { limit } => Self::ResponseBodyTooLarge { limit: *limit },
+            Self::CanNotExecuteRequest(reason) => Self::CanNotExecuteRequest(reason.clone()),
+            Self::InvalidHttpHandshake(reason) => Self::InvalidHttpHandshake(reason.clone()),
+            // There is one web socket, and it is not to be given to everybody
+            #[cfg(feature = "with-websocket")]
+            Self::HyperWebsocket(_) => Self::UpgradedToWebSocket,
+        }
+    }
 }
 
 /// Why a request can not be built out of the input it was given. A path, the name of a

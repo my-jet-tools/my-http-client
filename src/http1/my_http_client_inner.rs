@@ -16,8 +16,9 @@ use tokio::{
 use crate::{MyHttpClientDisconnect, MyHttpClientError};
 
 use super::{
-    write_loop::WriteLoopEvent, HttpAwaiterTask, HttpAwaitingTask, MyHttpClientConnectionContext,
-    MyHttpRequest, QueueOfRequests, WebSocketContextModel,
+    write_loop::WriteLoopEvent, ConnectionProgress, HttpAwaiterTask, HttpAwaitingTask,
+    MyHttpClientConnectionContext, MyHttpRequest, QueueOfRequests, SentRequest,
+    WebSocketContextModel,
 };
 
 /// Terminating chunk of a chunked body: zero size, no trailers
@@ -108,6 +109,7 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
                 // Looked at first: what is queued must not be taken with nowhere to write it
                 let write_stream = inner.write_stream.as_mut()?;
                 let payload = inner.queue_to_deliver.take()?;
+                inner.progress.write_queued();
                 Some((write_stream, payload, inner.send_to_socket_timeout))
             }
             WritePartState::UpgradedToWebSocket(_) => None,
@@ -133,6 +135,20 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
             WritePartState::Disconnected => Err(MyHttpClientError::Disconnected),
             WritePartState::Disposed => Err(MyHttpClientError::Disposed),
         }
+    }
+
+    /// The connection to give one more request to. One which takes no more of them is as good
+    /// as none
+    pub fn unwrap_as_taking_requests_mut(
+        &mut self,
+    ) -> Result<&mut MyHttpClientConnectionContext<TStream>, MyHttpClientError> {
+        let result = self.unwrap_as_connected_mut()?;
+
+        if !result.takes_requests() {
+            return Err(MyHttpClientError::Disconnected);
+        }
+
+        Ok(result)
     }
 }
 
@@ -180,27 +196,42 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
         state.1 = Some(sender);
     }
 
-    /// Fails when the client is disposed: a connection has nowhere to live then
+    /// Fails when the client is disposed: a connection has nowhere to live then.
+    ///
+    /// Gives the progress of the connection, for its read loop to tell of the responses
     pub async fn new_connection(
         &self,
         connection_id: u64,
         write_stream: WriteHalf<TStream>,
         send_to_socket_timeout: std::time::Duration,
-    ) -> Result<(), MyHttpClientError> {
+    ) -> Result<Arc<ConnectionProgress>, MyHttpClientError> {
         let mut state = self.state.lock().await;
 
         if state.0.is_disposed() {
             return Err(MyHttpClientError::Disposed);
         }
 
+        // The read loop of a connection which takes no more requests may be in the middle of its
+        // last response. The write half is let go then and not shut down: to many servers a
+        // client which says that it is done is a client which is gone, and they drop the rest of
+        // the body. The socket is closed when the read loop is over
+        if let WritePartState::Connected(context) = &mut state.0 {
+            if !context.takes_requests() {
+                context.write_stream = None;
+            }
+        }
+
         self.process_disconnect(&mut state.0, WritePartState::Disconnected)
             .await;
+
+        let progress = Arc::new(ConnectionProgress::default());
 
         state.0 = WritePartState::Connected(MyHttpClientConnectionContext {
             write_stream: Some(write_stream),
             queue_to_deliver: None,
             send_to_socket_timeout,
             streaming_request: false,
+            progress: progress.clone(),
         });
 
         self.waiting_ws_upgrade.store(false, Ordering::Relaxed);
@@ -210,23 +241,33 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
             metrics.tcp_connect(&self.name);
         }
 
-        Ok(())
+        Ok(progress)
+    }
+
+    /// Whether there is a connection to send a request through
+    pub async fn is_connected(&self) -> bool {
+        match &self.state.lock().await.0 {
+            WritePartState::Connected(context) => context.takes_requests(),
+            _ => false,
+        }
     }
 
     pub fn is_my_connection_id(&self, connection_id: u64) -> bool {
         self.connection_id.load(Ordering::Acquire) == connection_id
     }
 
+    /// `Disconnected`: there is no connection which takes requests, and this one is not given to
+    /// anybody
     pub async fn send(
         &self,
         req: &MyHttpRequest,
-    ) -> Result<(HttpAwaiterTask<TStream>, u64), MyHttpClientError> {
+    ) -> Result<SentRequest<TStream>, MyHttpClientError> {
         let mut writer = self.state.lock().await;
 
         let write_loop = writer.1.clone();
 
-        let (awaiter, connection_id) = {
-            let connection_context = writer.0.unwrap_as_connected_mut()?;
+        let sent = {
+            let connection_context = writer.0.unwrap_as_taking_requests_mut()?;
 
             // The write loop is what puts the request on the wire. With nobody to wake
             // up, the request would sit in the queue until its caller gives up
@@ -250,14 +291,21 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
                 }
             }
 
-            (awaiter, self.connection_id.load(Ordering::Relaxed))
+            SentRequest {
+                awaiter,
+                connection_id: self.connection_id.load(Ordering::Relaxed),
+                request_no: connection_context.progress.queue_request(),
+                progress: connection_context.progress.clone(),
+            }
         };
 
         if let Some(write_loop) = write_loop {
-            let _ = write_loop.send(WriteLoopEvent::Flush(connection_id)).await;
+            let _ = write_loop
+                .send(WriteLoopEvent::Flush(sent.connection_id))
+                .await;
         }
 
-        Ok((awaiter, connection_id))
+        Ok(sent)
     }
 
     /// Writes the head of a streamed request and keeps the wire for its body. Everything
@@ -280,7 +328,7 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
         let connection_id = self.connection_id.load(Ordering::Relaxed);
 
         let (awaiter, write_result) = {
-            let context = state.0.unwrap_as_connected_mut()?;
+            let context = state.0.unwrap_as_taking_requests_mut()?;
 
             if context.streaming_request {
                 return Err(MyHttpClientError::CanNotExecuteRequest(
@@ -295,6 +343,9 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
 
             let mut payload = context.queue_to_deliver.take().unwrap_or_default();
             req.write_streamed_head_to(&mut payload, content_size);
+
+            context.progress.queue_request();
+            context.progress.write_queued();
 
             let send_to_socket_timeout = context.send_to_socket_timeout;
 
@@ -498,6 +549,16 @@ impl<TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'stat
 
         if self.connection_id.load(Ordering::Relaxed) != connection_id {
             return;
+        }
+
+        // What is queued came before the connection turned out to be closing. Nothing of it is
+        // written yet, so it goes through another connection
+        if let WritePartState::Connected(context) = &mut state.0 {
+            if !context.takes_requests() {
+                context.queue_to_deliver = None;
+                self.queue_of_requests.notify_connection_lost();
+                return;
+            }
         }
 
         let mut has_error = false;

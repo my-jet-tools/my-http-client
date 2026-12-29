@@ -28,6 +28,9 @@ pub async fn read_headers<TStream: tokio::io::AsyncRead>(
         .version(version);
 
     let mut detected_body_size = DetectedBodySize::Unknown;
+    let mut body_end_is_ambiguous = false;
+    #[cfg(feature = "with-websocket")]
+    let mut is_upgraded_to_websocket = false;
     let mut headers_count: usize = 0;
 
     loop {
@@ -59,29 +62,44 @@ pub async fn read_headers<TStream: tokio::io::AsyncRead>(
 
         builder = result.0;
 
-        if !result.1.is_unknown() {
-            detected_body_size = result.1;
+        match result.1 {
+            DetectedBodySize::Unknown => {}
+            #[cfg(feature = "with-websocket")]
+            DetectedBodySize::WebSocketUpgrade => is_upgraded_to_websocket = true,
+            body_size => {
+                body_end_is_ambiguous |= !agree(&detected_body_size, &body_size);
+                detected_body_size = body_size;
+            }
         }
     }
 
-    // RFC 9112 §6.3 body-length precedence. The two 101 arms come first: a 101 is
-    // a 1xx status, but unlike a real interim response it switches the protocol
-    // away from HTTP, so it must never be skipped as a bodyless message.
+    // A 101 comes before the body-length precedence: it is a 1xx status, but unlike a
+    // real interim response it switches the protocol away from HTTP, so it must never be
+    // skipped as a bodyless message. And nothing but a 101 switches it: a refused upgrade
+    // carries `Upgrade: websocket` as well (426, RFC 9110 §15.5.22), and what the caller
+    // sends after an ordinary answer must not go to the upstream as a websocket.
+    if status_code == http::StatusCode::SWITCHING_PROTOCOLS {
+        #[cfg(feature = "with-websocket")]
+        if is_upgraded_to_websocket {
+            return Ok(ResponseHead::WebSocketUpgrade(
+                WebSocketUpgradeBuilder::new(builder),
+            ));
+        }
+
+        // Not handed over as a websocket: an upgrade to another protocol
+        // (`Upgrade: h2c`), or any 101 when the crate is built without the
+        // `with-websocket` feature. Read past as an interim response it would
+        // hang the read loop until the read timeout waiting for a >= 200 answer
+        // that the switched connection will never send.
+        return Ok(ResponseHead::SwitchedProtocols { builder });
+    }
+
+    let server_closes = server_closes_after(version, builder.headers_ref());
+
+    // RFC 9112 §6.3 body-length precedence.
     let body_expected = response_has_body(request_method.as_ref(), status_code);
 
     match detected_body_size {
-        #[cfg(feature = "with-websocket")]
-        DetectedBodySize::WebSocketUpgrade => Ok(ResponseHead::WebSocketUpgrade(
-            WebSocketUpgradeBuilder::new(builder),
-        )),
-        // A 101 which is not handed over as a websocket: an upgrade to another
-        // protocol (`Upgrade: h2c`), or any 101 when the crate is built without
-        // the `with-websocket` feature. Read past as an interim response it would
-        // hang the read loop until the read timeout waiting for a >= 200 answer
-        // that the switched connection will never send.
-        _ if status_code == http::StatusCode::SWITCHING_PROTOCOLS => {
-            Ok(ResponseHead::SwitchedProtocols { builder })
-        }
         // A non-101 1xx is an interim response, not the final one. It must
         // be skipped without completing the request (RFC 9110 §15.2); the read
         // loop keeps reading for the real >= 200 response. Checked before the
@@ -92,12 +110,36 @@ pub async fn read_headers<TStream: tokio::io::AsyncRead>(
         _ if !body_expected => Ok(ResponseHead::LengthBased {
             builder,
             body_size: 0,
+            server_closes,
         }),
-        DetectedBodySize::Chunked => Ok(ResponseHead::Chunked { builder }),
-        DetectedBodySize::Known(body_size) => Ok(ResponseHead::LengthBased { builder, body_size }),
+        // Whichever of the two ends is taken, the server may have meant the other one: what is left
+        // of the body would be read as the next response, the one to somebody else's request
+        _ if body_end_is_ambiguous => Err(HttpParseError::invalid_payload(
+            "Content-Length and Transfer-Encoding do not tell where the body of the response ends",
+        )),
+        DetectedBodySize::Chunked => Ok(ResponseHead::Chunked {
+            builder,
+            server_closes,
+        }),
+        DetectedBodySize::Known(body_size) => Ok(ResponseHead::LengthBased {
+            builder,
+            body_size,
+            server_closes,
+        }),
         // No length signal on a response that is allowed to have a body: the
         // body is delimited by connection close (read until EOF).
-        DetectedBodySize::Unknown => Ok(ResponseHead::UntilClose { builder }),
+        _ => Ok(ResponseHead::UntilClose { builder }),
+    }
+}
+
+/// Whether two headers of one response say the same of where its body ends. A length may be told
+/// twice, `chunked` may not (RFC 9112 §7.1)
+fn agree(told_before: &DetectedBodySize, told_now: &DetectedBodySize) -> bool {
+    match (told_before, told_now) {
+        (_, DetectedBodySize::OtherEncoding) => false,
+        (DetectedBodySize::Unknown, _) => true,
+        (DetectedBodySize::Known(before), DetectedBodySize::Known(now)) => before == now,
+        _ => false,
     }
 }
 
@@ -127,4 +169,21 @@ fn response_has_body(request_method: Option<&http::Method>, status: http::Status
     }
 
     true
+}
+
+/// Whether the server closes the connection behind the response (RFC 9112 §9.3): it says so in
+/// `Connection`, or it speaks HTTP/1.0 and does not say that it keeps it.
+fn server_closes_after(version: http::Version, headers: Option<&http::HeaderMap>) -> bool {
+    let says = |option: &str| {
+        headers.is_some_and(|headers| {
+            headers
+                .get_all(http::header::CONNECTION)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|value| value.split(','))
+                .any(|itm| itm.trim().eq_ignore_ascii_case(option))
+        })
+    };
+
+    says("close") || (version == http::Version::HTTP_10 && !says("keep-alive"))
 }

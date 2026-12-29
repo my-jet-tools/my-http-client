@@ -227,6 +227,9 @@ A slow producer therefore holds the whole connection - a long upload deserves a 
 own. If the upload breaks half way through (a timeout, a producer error, a dead socket) the
 connection is dropped: an upstream waiting for the rest of the chunks can not be reused.
 
+An upstream may answer before the upload is over and close the connection - a `413`, say. That answer
+is the result of the call then, and the rest of the body is not sent.
+
 Trailers are not sent - a frame which is not data is skipped.
 
 ## Streaming over HTTP/2 (`http2`)
@@ -387,6 +390,12 @@ goes on with the body, writing it to the `BodySender` whatever the framing is:
 | `transfer-encoding: chunked` | the data of the chunks a read() has brought, moved together over what framed them |
 | neither of them | what a read() has brought, until the upstream closes the connection |
 
+A head which does not tell one end of the body - two lengths which are not the same, a length together
+with a `transfer-encoding`, an encoding other than `chunked` - fails the request with
+`CanNotExecuteRequest` and closes the connection: read to the wrong end, the body would leave its rest
+for the next response. A chunk size which is not a number, `0x5`, ends the body with an error for the same
+reason.
+
 A piece is `MAX_RESPONSE_BODY_PIECE_SIZE` (64 KB) at most, and a chunk does not have to be complete
 to be sent. Each read is bounded by `set_read_from_stream_timeout`: a body which is silent for that
 long ends with an error. The read loop ends the body explicitly; a sender which is just dropped
@@ -426,9 +435,8 @@ two buffers.
 Dropping the reader before the end of the body lets the connection go. What is left of the body is
 read past - up to `MAX_ABANDONED_BODY_SIZE` (1 MB), for `ABANDONED_BODY_SKIP_TIMEOUT` (1 second) -
 and the connection goes on with the next response. With more than that left - a big download, an
-event stream - the connection is closed instead. The requests behind that body get `Disconnected`,
-which `do_request` answers by sending them again through a new connection - the way it does after
-any other disconnect.
+event stream - the connection is closed instead, and the requests behind that body are treated the way
+they are after any other disconnect - see [A lost connection of `http1`](#a-lost-connection-of-http1).
 
 The client has to outlive the body: dropping the client shuts the connection down.
 
@@ -477,3 +485,27 @@ caller as the final, bodyless response, and the connection is retired instead of
 The client retries only what it can prove is safe on its own connection. Replaying a request which
 may have already been executed upstream belongs to the caller: it owns the source data and knows
 which requests are safe to send twice - as a rule the idempotent methods only.
+
+### A lost connection of `http1`
+
+`http1::MyHttpClient::do_request` finds out that its connection is gone in one of two ways:
+
+* nothing of the request is written to it yet - the request goes through a new connection, whatever
+  its method is. There are up to `MAX_RECONNECTS` (4) of them, and then it is `Disconnected`: a server
+  which hangs up on everybody is not dialed for ever;
+* the request is written and no response comes - the server may have executed it. It is sent once more
+  only when its method is idempotent (`GET`, `HEAD`, `OPTIONS`, `TRACE`, `PUT`, `DELETE`) and the
+  connection has brought a response before: that is what a server which closes an idle connection looks
+  like. Anything else is `CanNotExecuteRequest`, so `is_retryable()` says no.
+
+A connection may say itself that it ends behind a response: `Connection: close`, HTTP/1.0 without
+`keep-alive`, a body with no other end than the end of the connection. It takes no more requests from
+the head of that response on. They go through a new connection at once, while the body is still being
+read from the old one.
+
+The requests which need a new connection share one dial, and its failure as well: a request waits for
+one `connect_timeout`, however many of them there are. The dial does not depend on the request which
+has started it - that one may be dropped, and the rest go on with the same dial.
+
+`request_timeout` starts when the request is given to a connection first and covers the second attempt
+as well.

@@ -24,7 +24,14 @@ pub(super) fn parse_chunk_size(src: &[u8]) -> Result<usize, HttpParseError> {
         }
     }
 
-    if end_of_hex == 0 {
+    // Behind the size there may be an extension: `;name=value`. With anything else there it is not
+    // a size: `0x10` is not a chunk of no bytes, the one which ends the body
+    let is_size = match src[end_of_hex..].trim_ascii_start().first() {
+        Some(&byte) => byte == b';',
+        None => true,
+    };
+
+    if end_of_hex == 0 || !is_size {
         // The line is whatever the upstream has sent: it does not have to be UTF-8 and
         // it can be as long as the read buffer
         let shown = &src[..src.len().min(MAX_CHUNK_SIZE_LEN_IN_ERROR)];

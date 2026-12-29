@@ -42,12 +42,15 @@ pub fn parse_http_header(
         )
     })?;
 
-    let value_str = value_str.trim();
+    let value_str = value_str.trim_matches([' ', '\t']);
 
     if name.eq_ignore_ascii_case("Content-Length") {
+        // Digits and nothing else: `parse` takes a `+` before them as well
+        let is_number = value_str.bytes().all(|byte| byte.is_ascii_digit());
+
         match value_str.parse() {
-            Ok(value) => body_size = DetectedBodySize::Known(value),
-            Err(_) => {
+            Ok(value) if is_number => body_size = DetectedBodySize::Known(value),
+            _ => {
                 return Err(HttpParseError::invalid_payload(format!(
                     "Invalid Content-Length value: {}",
                     head_of(value_str, MAX_CONTENT_LENGTH_LEN_IN_ERROR)
@@ -56,10 +59,12 @@ pub fn parse_http_header(
         }
     }
 
-    if name.eq_ignore_ascii_case("Transfer-Encoding")
-        && value_str.eq_ignore_ascii_case("chunked")
-    {
-        body_size = DetectedBodySize::Chunked;
+    if name.eq_ignore_ascii_case("Transfer-Encoding") {
+        body_size = if value_str.eq_ignore_ascii_case("chunked") {
+            DetectedBodySize::Chunked
+        } else {
+            DetectedBodySize::OtherEncoding
+        };
     }
 
     #[cfg(feature = "with-websocket")]

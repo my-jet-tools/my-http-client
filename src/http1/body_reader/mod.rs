@@ -16,9 +16,14 @@ pub enum ResponseHead {
     LengthBased {
         builder: http::response::Builder,
         body_size: usize,
+        /// The server closes the connection behind this response. A request written into it
+        /// before its end is seen here would be lost, so it takes no other one.
+        server_closes: bool,
     },
     Chunked {
         builder: http::response::Builder,
+        /// The same as of [`Self::LengthBased`]
+        server_closes: bool,
     },
     /// A close-delimited response body (RFC 9112 §6.3): no `Content-Length` and
     /// no `Transfer-Encoding`, so the body runs until the connection is closed.

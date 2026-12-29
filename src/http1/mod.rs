@@ -20,6 +20,11 @@ mod my_http_request_builder_inner;
 
 mod my_http_client_connection_context;
 pub use my_http_client_connection_context::*;
+mod connection_progress;
+pub use connection_progress::*;
+mod sent_request;
+pub use sent_request::*;
+mod shared_dial;
 
 pub use my_http_request_builder::*;
 
@@ -60,6 +65,9 @@ mod tcp_buffer_tests;
 
 #[cfg(test)]
 mod contract_tests;
+
+#[cfg(test)]
+mod lost_connection_tests;
 
 const CONTENT_LENGTH_HEADER_NAME: &str = "content-length";
 const TRANSFER_ENCODING_HEADER_NAME: &str = "transfer-encoding";

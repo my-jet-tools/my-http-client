@@ -418,7 +418,7 @@ impl RequestOnTheWire {
 /// `buffer` is carried between the requests of one connection on purpose: a pipelined
 /// request often arrives in the same read as the tail of the previous one, and dropping
 /// what is left in the buffer would lose it
-async fn read_request(socket: &mut TcpStream, buffer: &mut Vec<u8>) -> RequestOnTheWire {
+pub async fn read_request(socket: &mut TcpStream, buffer: &mut Vec<u8>) -> RequestOnTheWire {
     let headers_end = loop {
         if let Some(index) = find_sub_sequence(buffer, b"\r\n\r\n") {
             break index + 4;

@@ -7,8 +7,8 @@ use crate::{BodyReader, BodySender};
 use super::{HttpParseError, TcpBuffer};
 
 use super::{
-    BodyFraming, ChunksReadingMode, HttpTask, MyHttpClientInner, ResponseBodyOnTheWire,
-    ResponseHead,
+    BodyFraming, ChunksReadingMode, ConnectionProgress, HttpTask, MyHttpClientInner,
+    ResponseBodyOnTheWire, ResponseHead,
 };
 use tokio::io::ReadHalf;
 
@@ -18,6 +18,7 @@ pub async fn read_loop<
     mut read_stream: ReadHalf<TStream>,
     connection_id: u64,
     inner: Arc<MyHttpClientInner<TStream>>,
+    progress: Arc<ConnectionProgress>,
     read_timeout: Duration,
 ) -> Result<(), HttpParseError> {
     let mut do_read_to_buffer = true;
@@ -75,12 +76,16 @@ pub async fn read_loop<
                     }
                     continue;
                 }
-                ResponseHead::LengthBased { builder, body_size } => {
+                ResponseHead::LengthBased {
+                    builder,
+                    body_size,
+                    server_closes,
+                } => {
                     interim_count = 0;
 
                     let connection_goes_on = if body_size == 0 {
                         let response = builder.body(BodyReader::empty())?;
-                        deliver_response(&inner, connection_id, response)
+                        deliver_response(&inner, connection_id, &progress, response, server_closes)
                     } else {
                         let body = ResponseBodyOnTheWire::new(
                             &mut read_stream,
@@ -90,19 +95,27 @@ pub async fn read_loop<
                             print_input_http_stream,
                         );
 
-                        send_response(&inner, connection_id, builder, body).await?
+                        send_response(
+                            &inner,
+                            connection_id,
+                            &progress,
+                            builder,
+                            body,
+                            server_closes,
+                        )
+                        .await?
                     };
 
-                    if !connection_goes_on {
+                    if !connection_goes_on || server_closes {
                         return Ok(());
                     }
                 }
                 ResponseHead::UntilClose { builder } => {
                     // Close-delimited body: it is sent to its reader until EOF, then
                     // the loop stops. The stream is consumed by the close, so this
-                    // connection must not be reused for keep-alive. Returning Ok(())
-                    // lets `read_loop_stopped` transition it to Disconnected so the
-                    // next send reconnects.
+                    // connection must not be reused for keep-alive: it takes no more
+                    // requests from here on, and returning Ok(()) lets
+                    // `read_loop_stopped` transition it to Disconnected.
                     let body = ResponseBodyOnTheWire::new(
                         &mut read_stream,
                         &mut tcp_buffer,
@@ -111,11 +124,14 @@ pub async fn read_loop<
                         print_input_http_stream,
                     );
 
-                    send_response(&inner, connection_id, builder, body).await?;
+                    send_response(&inner, connection_id, &progress, builder, body, true).await?;
 
                     return Ok(());
                 }
-                ResponseHead::Chunked { builder } => {
+                ResponseHead::Chunked {
+                    builder,
+                    server_closes,
+                } => {
                     interim_count = 0;
 
                     let body = ResponseBodyOnTheWire::new(
@@ -126,17 +142,27 @@ pub async fn read_loop<
                         print_input_http_stream,
                     );
 
-                    if !send_response(&inner, connection_id, builder, body).await? {
+                    let connection_goes_on = send_response(
+                        &inner,
+                        connection_id,
+                        &progress,
+                        builder,
+                        body,
+                        server_closes,
+                    )
+                    .await?;
+
+                    if !connection_goes_on || server_closes {
                         return Ok(());
                     }
                 }
                 ResponseHead::SwitchedProtocols { builder } => {
                     // The protocol is switched away from HTTP: the head is the
                     // final answer, and the connection can not serve HTTP any
-                    // more. Returning Ok(()) lets `read_loop_stopped` move it to
-                    // Disconnected so the next send dials a new one.
+                    // more, so it takes no more requests. Returning Ok(()) lets
+                    // `read_loop_stopped` move it to Disconnected.
                     let response = builder.body(BodyReader::empty())?;
-                    deliver_response(&inner, connection_id, response);
+                    deliver_response(&inner, connection_id, &progress, response, true);
 
                     return Ok(());
                 }
@@ -184,17 +210,29 @@ pub async fn read_loop<
 ///
 /// The response is dropped then, and the reader of its body with it. It must not stay
 /// here: a body which is sent to a reader held by the sending side waits for a reader
-/// which is never going to read
+/// which is never going to read.
+///
+/// `is_last`: the connection ends behind this response. That is told before the response
+/// is handed over - its caller may send the next request at once - and after the request
+/// is taken out of the queue: the ones which are left there have no answer to wait for
 fn deliver_response<
     TStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + 'static,
 >(
     inner: &MyHttpClientInner<TStream>,
     connection_id: u64,
+    progress: &ConnectionProgress,
     response: http::Response<BodyReader>,
+    is_last: bool,
 ) -> bool {
     let Some(mut request) = inner.pop_request(connection_id, false) else {
         return false;
     };
+
+    progress.set_answered();
+
+    if is_last {
+        progress.set_closing();
+    }
 
     request.try_set_ok(HttpTask::Response(response)).is_ok()
 }
@@ -214,13 +252,15 @@ async fn send_response<
 >(
     inner: &MyHttpClientInner<TStream>,
     connection_id: u64,
+    progress: &ConnectionProgress,
     builder: http::response::Builder,
     mut body: ResponseBodyOnTheWire<'_, TStream>,
+    is_last: bool,
 ) -> Result<bool, HttpParseError> {
     let (sender, body_reader) = BodyReader::new(body.remains_to_read());
     let response = builder.body(body_reader)?;
 
-    if !deliver_response(inner, connection_id, response) {
+    if !deliver_response(inner, connection_id, progress, response, is_last) {
         return Ok(false);
     }
 
@@ -228,9 +268,10 @@ async fn send_response<
         return Ok(true);
     }
 
-    // The reader is dropped before the end of the body. A client which is disposed
+    // The reader is dropped before the end of the body. There is nothing to read the rest
+    // past for when no other response is going to come, and a client which is disposed
     // meanwhile has no use for the connection
-    if !inner.is_my_connection_id(connection_id) {
+    if is_last || !inner.is_my_connection_id(connection_id) {
         return Ok(false);
     }
 
